@@ -308,25 +308,88 @@ def find_section(text: str, term: str) -> str | None:
 
 
 def search_document(file_path: Path, question: str) -> dict | None:
+    """Search a source document using keyword-relevance scoring.
+
+    Strategy:
+      1. Extract meaningful keywords from the question (reuses `keywords()`).
+      2. Build the full question phrase for multi-word matching.
+      3. Score each page by how many query keywords appear in its text.
+      4. Return hits from the top-scoring pages, sorted by relevance.
+    """
     pages = extract_text(file_path)
     if not pages:
         return None
 
-    terms = re.split(r"\s+", question.strip())
-    terms = [t for t in terms if len(t) > 2]
+    q_keys = keywords(question)
+    if not q_keys:
+        return None
+
+    # Also try the full normalized question as a phrase
+    q_phrase = normalize(question)
+
+    scored_pages: list[tuple[float, int, str]] = []
+    for page_num, text in pages:
+        text_lower = text.lower()
+        page_keys = keywords(text)
+
+        # Score: fraction of query keywords found on this page
+        overlap = q_keys & page_keys
+        if not overlap:
+            continue
+        score = len(overlap) / len(q_keys)
+
+        # Bonus for full-phrase match
+        if q_phrase in text_lower:
+            score += 0.5
+
+        scored_pages.append((score, page_num, text))
+
+    if not scored_pages:
+        return None
+
+    # Sort by score descending, take top 10 pages
+    scored_pages.sort(key=lambda x: x[0], reverse=True)
+    top_pages = scored_pages[:10]
 
     best_hits = []
-    for page_num, text in pages:
-        for term in terms:
+    seen_sentences: set[str] = set()
+
+    for score, page_num, text in top_pages:
+        page_hits_for_page = []
+
+        # First: try matching the full phrase
+        phrase_sents = find_sentences(text, q_phrase)
+        for s in phrase_sents[:2]:
+            s_norm = normalize(s)
+            if s_norm not in seen_sentences:
+                seen_sentences.add(s_norm)
+                page_hits_for_page.append(s)
+
+        # Then: match individual keywords (only the overlapping ones)
+        overlap = q_keys & keywords(text)
+        for term in sorted(overlap):
             sents = find_sentences(text, term)
-            if sents:
+            for s in sents[:2]:
+                s_norm = normalize(s)
+                if s_norm not in seen_sentences:
+                    seen_sentences.add(s_norm)
+                    page_hits_for_page.append(s)
+
+        if page_hits_for_page:
+            # Find section for the first matched keyword
+            section = None
+            for term in sorted(q_keys & keywords(text)):
                 section = find_section(text, term)
-                best_hits.append({
-                    "term": term,
-                    "page": page_num,
-                    "section": section,
-                    "sentences": sents[:3],
-                })
+                if section:
+                    break
+
+            best_hits.append({
+                "page": page_num,
+                "score": round(score, 2),
+                "section": section,
+                "matched_keywords": sorted(q_keys & keywords(text)),
+                "sentences": page_hits_for_page[:5],
+            })
 
     if best_hits:
         return {
