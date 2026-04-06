@@ -49,8 +49,26 @@ DB_PATH = ROOT / "tools" / "archive_inventory.db"
 # Helpers
 # ---------------------------------------------------------------------------
 
+STOP_WORDS = frozenset(
+    "a an and are as at be by for from has have in is it of on or that the to was what where which who with".split()
+)
+
+
 def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def keywords(text: str) -> set[str]:
+    """Extract meaningful keywords from text, dropping stop words and short tokens."""
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 1 and w not in STOP_WORDS}
+
+
+def keyword_similarity(a: str, b: str) -> float:
+    """Return Jaccard similarity between the keyword sets of two strings."""
+    ka, kb = keywords(a), keywords(b)
+    if not ka or not kb:
+        return 0.0
+    return len(ka & kb) / len(ka | kb)
 
 
 def container_id(relative_path: str) -> str:
@@ -81,18 +99,44 @@ def ensure_container(relative_path: str) -> Path:
 
 
 def search_container(cpath: Path, question: str):
-    """Scan a JSONL container for a prior answer to this question."""
+    """Scan a JSONL container for a prior answer to this question.
+
+    First tries exact match; then falls back to keyword-overlap matching
+    (Jaccard >= 0.5) so that "MHO" and "Minimum Hydraulic Opening" resolve
+    to the same cached answer.
+    """
     q_norm = normalize(question)
     if not cpath.exists() or cpath.stat().st_size == 0:
         return None
+
+    entries = []
     with cpath.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            entry = json.loads(line)
-            if normalize(entry.get("question", "")) == q_norm:
-                return entry
+            entries.append(json.loads(line))
+
+    # Pass 1: exact match
+    for entry in entries:
+        if normalize(entry.get("question", "")) == q_norm:
+            return entry
+
+    # Pass 2: fuzzy keyword-overlap match
+    # Hit if: query keywords are a subset of cached keywords, OR Jaccard >= 0.5
+    q_keys = keywords(question)
+    best_entry, best_score = None, 0.0
+    for entry in entries:
+        cached_keys = keywords(entry.get("question", ""))
+        if q_keys and cached_keys and q_keys <= cached_keys:
+            return entry
+        score = keyword_similarity(question, entry.get("question", ""))
+        if score > best_score:
+            best_score = score
+            best_entry = entry
+    if best_score >= 0.5:
+        return best_entry
+
     return None
 
 
